@@ -13,12 +13,12 @@ API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 GIST_ID = os.environ["GIST_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-BOT_USERNAME = os.environ.get("BOT_USERNAME", "@ivpek_rasp_bot") # Замени на точный @username бота
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "@ivpek_rasp_bot")
 
-# Часовой пояс МСК (UTC+3)
 MSK = timezone(timedelta(hours=3))
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+is_crawling = False
 
 def get_gist_data():
     url = f"https://api.github.com/gists/{GIST_ID}"
@@ -28,7 +28,7 @@ def get_gist_data():
         content = r.json()["files"]["schedule_201.json"]["content"]
         try:
             return json.loads(content)
-        except:
+        except Exception:
             return {}
     return {}
 
@@ -108,14 +108,12 @@ def parse_bot_text(raw):
 
     return {"isChange": is_change, "dateStr": date_str, "dateKey": date_key, "lessons": lessons}
 
-def update_schedule_in_cloud(raw_text):
+def merge_into_db(db, raw_text):
     parsed = parse_bot_text(raw_text)
     if not parsed["lessons"] or not parsed["dateKey"]:
-        return
+        return False
 
-    db = get_gist_data()
     key = parsed["dateKey"]
-
     if parsed["isChange"] and key in db and "lessons" in db[key]:
         existing = list(db[key]["lessons"])
         for new_l in parsed["lessons"]:
@@ -132,29 +130,121 @@ def update_schedule_in_cloud(raw_text):
     else:
         db[key] = {"dateStr": parsed["dateStr"], "lessons": parsed["lessons"]}
 
-    save_gist_data(db)
-    print(f"Обновлено в Gist: {key} (пар: {len(db[key]['lessons'])})")
+    print(f"Подготовлено к сохранению: {key} (пар: {len(db[key]['lessons'])})")
+    return True
 
-# Слушаем все новые сообщения и замены от бота в реальном времени
+def update_schedule_in_cloud(raw_text):
+    db = get_gist_data()
+    if merge_into_db(db, raw_text):
+        save_gist_data(db)
+        print("Gist обновлён по входящему сообщению.")
+
 @client.on(events.NewMessage(from_users=BOT_USERNAME))
 async def handler(event):
-    text = event.raw_text
+    if is_crawling:
+        return
+    text = event.raw_text or ""
     if re.search(r"пара|расписание|изменение", text, re.I):
         update_schedule_in_cloud(text)
 
-# Фоновая задача: каждые 2 часа нажимаем кнопку "Расписание на завтра" в боте
-async def periodic_check():
-    await asyncio.sleep(3)
-    while True:
-        try:
-            await client.send_message(BOT_USERNAME, "Расписание на завтра")
-            await asyncio.sleep(5)
-            await client.send_message(BOT_USERNAME, "Расписание на сегодня")
-        except Exception as e:
-            print("Ошибка запроса:", e)
-        await asyncio.sleep(7200) # раз в 2 часа
+@client.on(events.MessageEdited(from_users=BOT_USERNAME))
+async def edit_handler(event):
+    if is_crawling:
+        return
+    text = event.raw_text or ""
+    if re.search(r"пара|расписание|изменение", text, re.I):
+        update_schedule_in_cloud(text)
 
-# Мини-сервер для Render, чтобы сервис не падал
+async def click_button_by_text(msg, pattern, exact=False):
+    if not msg or not msg.buttons:
+        return None
+    for r_idx, row in enumerate(msg.buttons):
+        for c_idx, btn in enumerate(row):
+            btn_text = (btn.text or "").strip()
+            matched = (btn_text == pattern) if exact else bool(re.search(pattern, btn_text, re.I))
+            if matched:
+                await msg.click(r_idx, c_idx)
+                await asyncio.sleep(1.5)
+                updated_msgs = await client.get_messages(BOT_USERNAME, limit=3)
+                for m in updated_msgs:
+                    if m.id == msg.id:
+                        return m
+                return updated_msgs[0] if updated_msgs else None
+    return None
+
+async def crawl_calendar_days():
+    global is_crawling
+    is_crawling = True
+    try:
+        await client.send_message(BOT_USERNAME, "Показать расписание")
+        await asyncio.sleep(2)
+
+        msgs = await client.get_messages(BOT_USERNAME, limit=3)
+        group_msg = next((m for m in msgs if m.buttons and "группу" in (m.raw_text or "").lower()), None)
+        if not group_msg:
+            print("Не найдено меню выбора группы")
+            return
+
+        cal_msg = await click_button_by_text(group_msg, r"Группа\s*201")
+        if not cal_msg or not cal_msg.buttons:
+            print("Не открылся календарь для группы 201")
+            return
+
+        db = get_gist_data()
+        changed_any = False
+        now_msk = datetime.now(MSK)
+        current_month = now_msk.month
+
+        # Собираем расписание на сегодня и 10 дней вперёд
+        for offset in range(0, 11):
+            target_date = now_msk + timedelta(days=offset)
+            if target_date.weekday() == 6:  # Пропускаем воскресенье
+                continue
+
+            if target_date.month != current_month:
+                cal_msg = await click_button_by_text(cal_msg, "→", exact=True)
+                current_month = target_date.month
+                if not cal_msg:
+                    break
+
+            day_str = str(target_date.day)
+            before_ids = [m.id for m in await client.get_messages(BOT_USERNAME, limit=2)]
+            cal_msg = await click_button_by_text(cal_msg, day_str, exact=True)
+            await asyncio.sleep(1.2)
+
+            recent = await client.get_messages(BOT_USERNAME, limit=4)
+            for m in recent:
+                text = m.raw_text or ""
+                if re.search(r"\d+\s*Пара", text, re.I):
+                    if merge_into_db(db, text):
+                        changed_any = True
+                    break
+
+            # Если бот прислал расписание отдельным сообщением и закрыл календарь, открываем его заново
+            if not cal_msg or not cal_msg.buttons or not any(
+                any((b.text or "").strip().isdigit() for b in row) for row in cal_msg.buttons
+            ):
+                await client.send_message(BOT_USERNAME, "Показать расписание")
+                await asyncio.sleep(1.8)
+                msgs = await client.get_messages(BOT_USERNAME, limit=3)
+                group_msg = next((m for m in msgs if m.buttons and "группу" in (m.raw_text or "").lower()), None)
+                if group_msg:
+                    cal_msg = await click_button_by_text(group_msg, r"Группа\s*201")
+
+        if changed_any:
+            save_gist_data(db)
+            print(f"Календарь успешно синхронизирован! Всего дней в базе: {len(db)}")
+    except Exception as e:
+        print("Ошибка обхода календаря:", e)
+    finally:
+        is_crawling = False
+
+async def periodic_check():
+    await asyncio.sleep(4)
+    while True:
+        await crawl_calendar_days()
+        await asyncio.sleep(7200)  # раз в 2 часа
+
 async def health_check(request):
     return web.Response(text="IVPEK Parser is running!")
 
