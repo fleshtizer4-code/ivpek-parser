@@ -159,7 +159,9 @@ async def health_check(request):
     return web.Response(text="IVPEK Parser is running!")
 
 async def main():
-    await client.start()
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError("Неверный SESSION_STRING! Проверь переменную в Render.")
     asyncio.create_task(periodic_check())
     app = web.Application()
     app.router.add_get("/", health_check)
