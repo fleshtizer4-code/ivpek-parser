@@ -1,25 +1,37 @@
 import os
 import re
+import io
 import json
 import asyncio
 import requests
+import openpyxl
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from aiohttp import web
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
 
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
-SESSION_STRING = os.environ["SESSION_STRING"]
 GIST_ID = os.environ["GIST_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-BOT_USERNAME = os.environ.get("BOT_USERNAME", "@ivpek_rasp_bot")
 NTFY_TOPIC = "ugscli"
+
+CLOUD_SHARE_TOKEN = "nUhzqJPHwsLtOtG"
+WEBDAV_URL = "https://cloud.ivpek.ru/public.php/webdav/"
+TARGET_GROUP = "201"
 
 MSK = timezone(timedelta(hours=3))
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-is_crawling = False
+MONTHS_GENITIVE = [
+    "", "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря"
+]
+
+PAIR_MAP = {
+    "1/2": ("1", "08:00", "09:35"),
+    "3/4": ("2", "09:45", "11:20"),
+    "5/6": ("3", "12:00", "13:35"),
+    "7/8": ("4", "13:45", "15:20"),
+    "9/10": ("5", "15:30", "17:05"),
+    "11/12": ("6", "17:15", "18:50"),
+}
 
 def send_push_notification(title, message):
     if not NTFY_TOPIC:
@@ -41,7 +53,7 @@ def send_push_notification(title, message):
 def get_gist_data():
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}"}
-    r = requests.get(url, headers=headers)
+    r = requests.get(url, headers=headers, timeout=10)
     if r.status_code == 200:
         content = r.json()["files"]["schedule_201.json"]["content"]
         try:
@@ -60,228 +72,222 @@ def save_gist_data(data):
             }
         }
     }
-    requests.patch(url, headers=headers, json=payload)
+    requests.patch(url, headers=headers, json=payload, timeout=10)
 
-def parse_bot_text(raw):
-    is_change = bool(re.search(r"ИЗМЕНЕНИЕ", raw, re.I))
-    date_str = "Сегодня"
-    date_key = ""
+def list_cloud_excel_files():
+    """Получает список всех .xlsx файлов из публичной папки облака колледжа через WebDAV"""
+    try:
+        resp = requests.request(
+            "PROPFIND",
+            WEBDAV_URL,
+            auth=(CLOUD_SHARE_TOKEN, ""),
+            headers={"Depth": "1"},
+            timeout=15
+        )
+        if resp.status_code not in (200, 207):
+            print(f"Ошибка WebDAV PROPFIND: {resp.status_code}")
+            return []
 
-    date_match = re.search(r"(\d{1,2})\s+([а-яё]+)", raw, re.I)
-    if date_match:
-        day_num = int(date_match.group(1))
-        month_word = date_match.group(2).lower()
-        date_str = f"{day_num} {month_word}"
-        date_key = f"{day_num} {month_word}"
+        root = ET.fromstring(resp.content)
+        files = []
+        for response in root.findall(".//{DAV:}response"):
+            href_el = response.find("{DAV:}href")
+            if href_el is None or not href_el.text:
+                continue
+            href = requests.utils.unquote(href_el.text)
+            if href.lower().endswith(".xlsx"):
+                filename = href.rstrip("/").split("/")[-1]
+                # Пропускаем временные файлы Excel (~$...)
+                if filename.startswith("~$"):
+                    continue
+                files.append((filename, href))
+        return files
+    except Exception as e:
+        print("Ошибка получения списка файлов из облака:", e)
+        return []
 
-    lines = [l.strip() for l in raw.split("\n") if l.strip()]
-    lessons = []
-    current = None
-
-    for line in lines:
-        para_match = re.search(r"(\d+)\s*Пара", line, re.I)
-        if para_match and len(line) < 15:
-            if current and current["subject"] and current["start"]:
-                lessons.append(current)
-            current = {
-                "num": para_match.group(1),
-                "subjectParts": [],
-                "room": "—",
-                "start": "",
-                "end": "",
-                "isChanged": is_change
-            }
-            continue
-
-        if not current:
-            continue
-
-        clean = re.sub(r"^[^а-яА-ЯёЁa-zA-Z0-9]+", "", line).strip()
-        if not clean:
-            continue
-
-        time_match = re.search(r"(\d{1,2}[.:]\d{2})\s*[-–—]\s*(\d{1,2}[.:]\d{2})", clean)
-        if time_match:
-            s = time_match.group(1).replace(".", ":")
-            if len(s) == 4: s = "0" + s
-            e = time_match.group(2).replace(".", ":")
-            if len(e) == 4: e = "0" + e
-            current["start"] = s
-            current["end"] = e
-            continue
-
-        if re.search(r"каб", clean, re.I) or re.search(r"\s[-–—]\s*\d+", clean):
-            parts = re.split(r"\s*[-–—]\s*", clean)
-            current["room"] = parts[1].strip() if len(parts) > 1 else "—"
-            continue
-
-        current["subjectParts"].append(clean)
-        current["subject"] = " ".join(current["subjectParts"])
-
-    if current and current["subject"] and current["start"]:
-        lessons.append(current)
-
-    for l in lessons:
-        l.pop("subjectParts", None)
-
-    return {"isChange": is_change, "dateStr": date_str, "dateKey": date_key, "lessons": lessons}
-
-def merge_into_db(db, raw_text):
-    parsed = parse_bot_text(raw_text)
-    if not parsed["lessons"] or not parsed["dateKey"]:
-        return False, None
-
-    key = parsed["dateKey"]
-    old_lessons = db.get(key, {}).get("lessons", [])
-
-    if parsed["isChange"] and key in db and "lessons" in db[key]:
-        existing = list(db[key]["lessons"])
-        for new_l in parsed["lessons"]:
-            found = False
-            for idx, item in enumerate(existing):
-                if item["num"] == new_l["num"]:
-                    existing[idx] = new_l
-                    found = True
-                    break
-            if not found:
-                existing.append(new_l)
-        existing.sort(key=lambda x: int(x["num"]))
-        db[key] = {"dateStr": parsed["dateStr"], "lessons": existing}
+def download_cloud_file(href):
+    """Скачивает конкретный Excel-файл по WebDAV href"""
+    if href.startswith("http"):
+        url = href
     else:
-        db[key] = {"dateStr": parsed["dateStr"], "lessons": parsed["lessons"]}
-
-    new_lessons = db[key]["lessons"]
-    change_summary = None
-
-    if parsed["isChange"] or (old_lessons and old_lessons != new_lessons):
-        lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — {l['room']}" for l in new_lessons]
-        change_summary = f"Изменения на {key}:\n" + "\n".join(lines)
-
-    print(f"Подготовлено к сохранению: {key} (пар: {len(new_lessons)})")
-    return True, change_summary
-
-def update_schedule_in_cloud(raw_text):
-    db = get_gist_data()
-    updated, alert_text = merge_into_db(db, raw_text)
-    if updated:
-        save_gist_data(db)
-        print("Gist обновлён по входящему сообщению.")
-        if alert_text:
-            send_push_notification("⚡ Изменение в расписании!", alert_text)
-
-@client.on(events.NewMessage(from_users=BOT_USERNAME))
-async def handler(event):
-    if is_crawling:
-        return
-    text = event.raw_text or ""
-    if re.search(r"пара|расписание|изменение", text, re.I):
-        update_schedule_in_cloud(text)
-
-@client.on(events.MessageEdited(from_users=BOT_USERNAME))
-async def edit_handler(event):
-    if is_crawling:
-        return
-    text = event.raw_text or ""
-    if re.search(r"пара|расписание|изменение", text, re.I):
-        update_schedule_in_cloud(text)
-
-async def click_button_by_text(msg, pattern, exact=False):
-    if not msg or not msg.buttons:
-        return None
-    for r_idx, row in enumerate(msg.buttons):
-        for c_idx, btn in enumerate(row):
-            btn_text = (btn.text or "").strip()
-            matched = (btn_text == pattern) if exact else bool(re.search(pattern, btn_text, re.I))
-            if matched:
-                await msg.click(r_idx, c_idx)
-                await asyncio.sleep(1.5)
-                updated_msgs = await client.get_messages(BOT_USERNAME, limit=3)
-                for m in updated_msgs:
-                    if m.id == msg.id:
-                        return m
-                return updated_msgs[0] if updated_msgs else None
+        url = "https://cloud.ivpek.ru" + href
+    r = requests.get(url, auth=(CLOUD_SHARE_TOKEN, ""), timeout=20)
+    if r.status_code == 200:
+        return r.content
     return None
 
-async def crawl_calendar_days():
-    global is_crawling
-    is_crawling = True
-    try:
-        await client.send_message(BOT_USERNAME, "Показать расписание")
-        await asyncio.sleep(2)
+def clean_room(val):
+    if val is None:
+        return "—"
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s if s and s.lower() != "nan" else "—"
 
-        msgs = await client.get_messages(BOT_USERNAME, limit=3)
-        group_msg = next((m for m in msgs if m.buttons and "группу" in (m.raw_text or "").lower()), None)
-        if not group_msg:
-            print("Не найдено меню выбора группы")
-            return
+def parse_excel_bytes(file_bytes, filename):
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    ws = wb.active
 
-        cal_msg = await click_button_by_text(group_msg, r"Группа\s*201")
-        if not cal_msg or not cal_msg.buttons:
-            print("Не открылся календарь для группы 201")
-            return
+    is_change = bool(re.search(r"изменен", filename, re.I))
+    date_str = ""
+    date_key = ""
 
-        db = get_gist_data()
-        changed_any = False
-        now_msk = datetime.now(MSK)
-        current_month = now_msk.month
-
-        for offset in range(0, 11):
-            target_date = now_msk + timedelta(days=offset)
-            if target_date.weekday() == 6:
-                continue
-
-            if target_date.month != current_month:
-                cal_msg = await click_button_by_text(cal_msg, "→", exact=True)
-                current_month = target_date.month
-                if not cal_msg:
+    # Ищем дату в верхних 12 строках (например: "НА 03.12.2026 (ЧЕТВЕРГ)")
+    for r in range(1, min(15, ws.max_row + 1)):
+        for c in range(1, min(15, ws.max_column + 1)):
+            val = str(ws.cell(r, c).value or "")
+            if re.search(r"ИЗМЕНЕНИЕ", val, re.I):
+                is_change = True
+            m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", val)
+            if m:
+                day_num = int(m.group(1))
+                month_num = int(m.group(2))
+                if 1 <= month_num <= 12:
+                    month_word = MONTHS_GENITIVE[month_num]
+                    date_key = f"{day_num} {month_word}"
+                    day_match = re.search(r"\(([а-яА-ЯёЁ]+)\)", val)
+                    weekday_part = f" ({day_match.group(1).capitalize()})" if day_match else ""
+                    date_str = f"{day_num} {month_word}{weekday_part}"
                     break
+        if date_key:
+            break
 
-            day_str = str(target_date.day)
-            cal_msg = await click_button_by_text(cal_msg, day_str, exact=True)
-            await asyncio.sleep(1.2)
+    # Если в шапке дата не нашлась, пробуем вытащить из имени файла ("Изменение на 3 декабря.xlsx")
+    if not date_key:
+        m_fn = re.search(r"(\d{1,2})\s+([а-яё]+)", filename, re.I)
+        if m_fn:
+            day_num = int(m_fn.group(1))
+            month_word = m_fn.group(2).lower()
+            date_key = f"{day_num} {month_word}"
+            date_str = date_key
 
-            recent = await client.get_messages(BOT_USERNAME, limit=4)
-            for m in recent:
-                text = m.raw_text or ""
-                if re.search(r"\d+\s*Пара", text, re.I):
-                    ok, alert_text = merge_into_db(db, text)
-                    if ok:
-                        changed_any = True
-                        if alert_text:
-                            send_push_notification("⚡ Обновилось расписание!", alert_text)
-                    break
+    if not date_key:
+        return None
 
-            if not cal_msg or not cal_msg.buttons or not any(
-                any((b.text or "").strip().isdigit() for b in row) for row in cal_msg.buttons
-            ):
-                await client.send_message(BOT_USERNAME, "Показать расписание")
-                await asyncio.sleep(1.8)
-                msgs = await client.get_messages(BOT_USERNAME, limit=3)
-                group_msg = next((m for m in msgs if m.buttons and "группу" in (m.raw_text or "").lower()), None)
-                if group_msg:
-                    cal_msg = await click_button_by_text(group_msg, r"Группа\s*201")
+    # Ищем ячейку с номером нашей группы ("201")
+    group_row = None
+    group_col = None
+    for r in range(1, ws.max_row + 1):
+        for c in range(1, ws.max_column + 1):
+            cell_val = str(ws.cell(r, c).value or "").strip()
+            if cell_val.endswith(".0"):
+                cell_val = cell_val[:-2]
+            if cell_val == TARGET_GROUP:
+                group_row = r
+                group_col = c
+                break
+        if group_row:
+            break
 
-        if changed_any:
-            save_gist_data(db)
-            print(f"Календарь успешно синхронизирован! Всего дней в базе: {len(db)}")
-    except Exception as e:
-        print("Ошибка обхода календаря:", e)
-    finally:
-        is_crawling = False
+    if not group_row or not group_col:
+        return None
+
+    lessons = []
+    # Читаем пары под строкой заголовка группы (обычно 6 строк: 1/2 .. 11/12)
+    for r in range(group_row + 1, min(group_row + 10, ws.max_row + 1)):
+        pair_code = str(ws.cell(r, 1).value or "").strip()
+        if pair_code not in PAIR_MAP:
+            # Если наткнулись на следующий блок групп — останавливаемся
+            if any(str(ws.cell(r, col).value or "").strip().isdigit() for col in range(2, 10)):
+                break
+            continue
+
+        subj_raw = ws.cell(r, group_col).value
+        if not subj_raw or str(subj_raw).strip().lower() in ("", "nan", "none"):
+            continue
+
+        # Убираем лишние переносы строк внутри ячейки предмета
+        subj_lines = [line.strip() for line in str(subj_raw).split("\n") if line.strip()]
+        subject_clean = " ".join(subj_lines)
+
+        room_raw = ws.cell(r, group_col + 1).value
+        room_clean = clean_room(room_raw)
+
+        num_str, default_start, default_end = PAIR_MAP[pair_code]
+
+        # Проверяем, не указано ли во 2-м столбце нестандартное время
+        time_cell = str(ws.cell(r, 2).value or "").strip()
+        tm = re.search(r"(\d{1,2})[.:](\d{2})\s*[-–—]\s*(\d{1,2})[.:](\d{2})", time_cell)
+        if tm:
+            start_t = f"{int(tm.group(1)):02d}:{tm.group(2)}"
+            end_t = f"{int(tm.group(3)):02d}:{tm.group(4)}"
+        else:
+            start_t, end_t = default_start, default_end
+
+        lessons.append({
+            "num": num_str,
+            "subject": subject_clean,
+            "room": room_clean,
+            "start": start_t,
+            "end": end_t,
+            "isChanged": is_change
+        })
+
+    return {
+        "dateKey": date_key,
+        "dateStr": date_str,
+        "isChange": is_change,
+        "lessons": lessons
+    }
+
+def sync_from_college_cloud():
+    files = list_cloud_excel_files()
+    if not files:
+        print("Файлы в облаке не найдены или облако недоступно.")
+        return
+
+    db = get_gist_data()
+    changed_any = False
+
+    # Сортируем файлы так, чтобы сначала шли обычные расписания, а поверх них накладывались "Изменения"
+    files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
+
+    for filename, href in files:
+        content = download_cloud_file(href)
+        if not content:
+            continue
+        parsed = parse_excel_bytes(content, filename)
+        if not parsed or not parsed["lessons"]:
+            continue
+
+        key = parsed["dateKey"]
+        old_entry = db.get(key)
+        old_lessons = old_entry.get("lessons", []) if old_entry else []
+        new_lessons = parsed["lessons"]
+
+        if old_lessons != new_lessons:
+            db[key] = {
+                "dateStr": parsed["dateStr"],
+                "lessons": new_lessons
+            }
+            changed_any = True
+            print(f"Обновлено из файла '{filename}' -> {key} ({len(new_lessons)} пар)")
+
+            lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
+            title = f"⚡ Изменение на {key}!" if parsed["isChange"] else f"📅 Расписание на {key}"
+            send_push_notification(title, "\n".join(lines))
+
+    if changed_any:
+        save_gist_data(db)
+        print("Gist успешно обновлён из облака колледжа!")
+    else:
+        print("Новых изменений в облаке колледжа нет.")
 
 async def periodic_check():
-    await asyncio.sleep(4)
+    await asyncio.sleep(3)
     while True:
-        await crawl_calendar_days()
-        await asyncio.sleep(7200)
+        try:
+            await asyncio.to_thread(sync_from_college_cloud)
+        except Exception as e:
+            print("Ошибка цикла синхронизации:", e)
+        # Проверяем облако колледжа каждые 15 минут (900 сек)
+        await asyncio.sleep(900)
 
 async def health_check(request):
-    return web.Response(text="IVPEK Parser is running!")
+    return web.Response(text="IVPEK Direct Excel Parser is running!")
 
 async def main():
-    await client.connect()
-    if not await client.is_user_authorized():
-        raise RuntimeError("Неверный SESSION_STRING! Проверь переменную в Render.")
     asyncio.create_task(periodic_check())
     app = web.Application()
     app.router.add_route("*", "/", health_check)
@@ -290,8 +296,8 @@ async def main():
     port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"Сервер запущен на порту {port}")
-    await client.run_until_disconnected()
+    print(f"Прямой парсер облака ИВПЭК запущен на порту {port}")
+    await asyncio.Event().wait()
 
 if __name__ == "__main__":
     asyncio.run(main())
