@@ -144,7 +144,7 @@ async def handler(event):
 
 # Фоновая задача: каждые 2 часа нажимаем кнопку "Расписание на завтра" в боте
 async def periodic_check():
-    await client.wait_until_ready()
+    await asyncio.sleep(3)
     while True:
         try:
             await client.send_message(BOT_USERNAME, "Расписание на завтра")
