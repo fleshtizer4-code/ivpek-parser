@@ -14,11 +14,29 @@ SESSION_STRING = os.environ["SESSION_STRING"]
 GIST_ID = os.environ["GIST_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@ivpek_rasp_bot")
+NTFY_TOPIC = "ugscli"
 
 MSK = timezone(timedelta(hours=3))
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 is_crawling = False
+
+def send_push_notification(title, message):
+    if not NTFY_TOPIC:
+        return
+    try:
+        requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=message.encode("utf-8"),
+            headers={
+                "Title": title.encode("utf-8"),
+                "Priority": "high",
+                "Tags": "warning,school"
+            },
+            timeout=5
+        )
+    except Exception as e:
+        print("Ошибка отправки пуша:", e)
 
 def get_gist_data():
     url = f"https://api.github.com/gists/{GIST_ID}"
@@ -111,9 +129,11 @@ def parse_bot_text(raw):
 def merge_into_db(db, raw_text):
     parsed = parse_bot_text(raw_text)
     if not parsed["lessons"] or not parsed["dateKey"]:
-        return False
+        return False, None
 
     key = parsed["dateKey"]
+    old_lessons = db.get(key, {}).get("lessons", [])
+
     if parsed["isChange"] and key in db and "lessons" in db[key]:
         existing = list(db[key]["lessons"])
         for new_l in parsed["lessons"]:
@@ -130,14 +150,24 @@ def merge_into_db(db, raw_text):
     else:
         db[key] = {"dateStr": parsed["dateStr"], "lessons": parsed["lessons"]}
 
-    print(f"Подготовлено к сохранению: {key} (пар: {len(db[key]['lessons'])})")
-    return True
+    new_lessons = db[key]["lessons"]
+    change_summary = None
+
+    if parsed["isChange"] or (old_lessons and old_lessons != new_lessons):
+        lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — {l['room']}" for l in new_lessons]
+        change_summary = f"Изменения на {key}:\n" + "\n".join(lines)
+
+    print(f"Подготовлено к сохранению: {key} (пар: {len(new_lessons)})")
+    return True, change_summary
 
 def update_schedule_in_cloud(raw_text):
     db = get_gist_data()
-    if merge_into_db(db, raw_text):
+    updated, alert_text = merge_into_db(db, raw_text)
+    if updated:
         save_gist_data(db)
         print("Gist обновлён по входящему сообщению.")
+        if alert_text:
+            send_push_notification("⚡ Изменение в расписании!", alert_text)
 
 @client.on(events.NewMessage(from_users=BOT_USERNAME))
 async def handler(event):
@@ -195,10 +225,9 @@ async def crawl_calendar_days():
         now_msk = datetime.now(MSK)
         current_month = now_msk.month
 
-        # Собираем расписание на сегодня и 10 дней вперёд
         for offset in range(0, 11):
             target_date = now_msk + timedelta(days=offset)
-            if target_date.weekday() == 6:  # Пропускаем воскресенье
+            if target_date.weekday() == 6:
                 continue
 
             if target_date.month != current_month:
@@ -208,7 +237,6 @@ async def crawl_calendar_days():
                     break
 
             day_str = str(target_date.day)
-            before_ids = [m.id for m in await client.get_messages(BOT_USERNAME, limit=2)]
             cal_msg = await click_button_by_text(cal_msg, day_str, exact=True)
             await asyncio.sleep(1.2)
 
@@ -216,11 +244,13 @@ async def crawl_calendar_days():
             for m in recent:
                 text = m.raw_text or ""
                 if re.search(r"\d+\s*Пара", text, re.I):
-                    if merge_into_db(db, text):
+                    ok, alert_text = merge_into_db(db, text)
+                    if ok:
                         changed_any = True
+                        if alert_text:
+                            send_push_notification("⚡ Обновилось расписание!", alert_text)
                     break
 
-            # Если бот прислал расписание отдельным сообщением и закрыл календарь, открываем его заново
             if not cal_msg or not cal_msg.buttons or not any(
                 any((b.text or "").strip().isdigit() for b in row) for row in cal_msg.buttons
             ):
@@ -243,7 +273,7 @@ async def periodic_check():
     await asyncio.sleep(4)
     while True:
         await crawl_calendar_days()
-        await asyncio.sleep(7200)  # раз в 2 часа
+        await asyncio.sleep(7200)
 
 async def health_check(request):
     return web.Response(text="IVPEK Parser is running!")
@@ -254,7 +284,7 @@ async def main():
         raise RuntimeError("Неверный SESSION_STRING! Проверь переменную в Render.")
     asyncio.create_task(periodic_check())
     app = web.Application()
-    app.router.add_get("/", health_check)
+    app.router.add_route("*", "/", health_check)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
