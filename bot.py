@@ -15,8 +15,7 @@ GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 NTFY_TOPIC = "ugscli"
 
 CLOUD_SHARE_TOKEN = "nUhzqJPHwsLtOtG"
-WEBDAV_URL = "https://cloud.ivpek.ru/public.php/webdav/"
-PUBLIC_SHARE_URL = f"https://cloud.ivpek.ru/s/{CLOUD_SHARE_TOKEN}"
+CLOUD_BASE = "https://cloud.ivpek.ru"
 TARGET_GROUP = "201"
 
 MSK = timezone(timedelta(hours=3))
@@ -36,8 +35,9 @@ PAIR_MAP = {
     "11/12": ("6", "17:15", "18:50"),
 }
 
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+COMMON_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "X-Requested-With": "XMLHttpRequest",
 }
 
 def send_push_notification(title, message):
@@ -83,99 +83,70 @@ def save_gist_data(data):
     if res.status_code != 200:
         print(f"Ошибка сохранения Gist ({res.status_code}):", res.text[:200])
 
-def extract_xlsx_links_from_text(text):
-    """Запасной парсер ссылок на .xlsx из HTML или повреждённого XML"""
+def parse_webdav_xml(xml_bytes):
+    """Разбирает XML-ответ WebDAV PROPFIND и возвращает список (filename, href)"""
+    root = ET.fromstring(xml_bytes)
     files = []
-    seen = set()
-
-    # 1. Ищем href="..." или <d:href>...</d:href> заканчивающиеся на .xlsx
-    patterns = [
-        r'<[^>]*href[^>]*>([^<]+\.xlsx)</[^>]*href>',
-        r'href=["\']([^"\']+\.xlsx(?:\?[^"\']*)?)["\']',
-        r'(/public\.php/webdav/[^"\'<>\s]+\.xlsx)',
-    ]
-    for pat in patterns:
-        for match in re.findall(pat, text, flags=re.I):
-            unquoted = requests.utils.unquote(match).replace("&amp;", "&")
-            clean_path = unquoted.split("?")[0]
-            filename = clean_path.rstrip("/").split("/")[-1]
-            if not filename or filename.startswith("~$") or filename in seen:
+    for response in root.findall(".//{DAV:}response"):
+        href_el = response.find("{DAV:}href")
+        if href_el is None or not href_el.text:
+            continue
+        href = requests.utils.unquote(href_el.text)
+        if href.lower().endswith(".xlsx"):
+            filename = href.rstrip("/").split("/")[-1]
+            if filename.startswith("~$"):
                 continue
-            seen.add(filename)
-            if unquoted.startswith("http"):
-                href = unquoted
-            elif unquoted.startswith("/"):
-                href = unquoted
-            else:
-                href = f"/public.php/webdav/{filename}"
-            files.append((filename, href))
-
-    # 2. Если в HTML Nextcloud имена файлов лежат в атрибутах data-file="...xlsx"
-    for fn_raw in re.findall(r'data-file=["\']([^"\']+\.xlsx)["\']', text, flags=re.I):
-        filename = requests.utils.unquote(fn_raw).replace("&amp;", "&").strip()
-        if filename and not filename.startswith("~$") and filename not in seen:
-            seen.add(filename)
-            encoded_fn = requests.utils.quote(filename)
-            files.append((filename, f"/public.php/webdav/{encoded_fn}"))
-
+            files.append((filename, href_el.text.strip()))
     return files
 
 def list_cloud_excel_files():
-    """Получает список всех .xlsx файлов из публичной папки облака колледжа"""
-    try:
-        resp = requests.request(
-            "PROPFIND",
-            WEBDAV_URL,
-            auth=(CLOUD_SHARE_TOKEN, ""),
-            headers={**BROWSER_HEADERS, "Depth": "1"},
-            timeout=15
-        )
-        print(f"WebDAV статус: {resp.status_code}, Content-Type: {resp.headers.get('Content-Type', '')}")
+    """Пробует стандартные WebDAV-эндпоинты ownCloud / oCIS для публичной папки"""
+    candidates = [
+        # 1. Новый стандартный WebDAV для публичных ссылок в ownCloud Infinite Scale (oCIS)
+        (f"{CLOUD_BASE}/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
+        # 2. Классический WebDAV с X-Requested-With
+        (f"{CLOUD_BASE}/public.php/webdav/", (CLOUD_SHARE_TOKEN, "")),
+        # 3. Альтернативный путь remote.php/dav
+        (f"{CLOUD_BASE}/remote.php/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
+    ]
 
-        if resp.status_code in (200, 207):
-            try:
-                root = ET.fromstring(resp.content)
-                files = []
-                for response in root.findall(".//{DAV:}response"):
-                    href_el = response.find("{DAV:}href")
-                    if href_el is None or not href_el.text:
-                        continue
-                    href = requests.utils.unquote(href_el.text)
-                    if href.lower().endswith(".xlsx"):
-                        filename = href.rstrip("/").split("/")[-1]
-                        if filename.startswith("~$"):
-                            continue
-                        files.append((filename, href))
+    for url, auth_pair in candidates:
+        try:
+            resp = requests.request(
+                "PROPFIND",
+                url,
+                auth=auth_pair,
+                headers={**COMMON_HEADERS, "Depth": "1", "Content-Type": "application/xml"},
+                timeout=15
+            )
+            ctype = resp.headers.get("Content-Type", "")
+            print(f"Проверка {url} -> HTTP {resp.status_code}, Type: {ctype}")
+
+            if resp.status_code in (200, 207) and "xml" in ctype.lower():
+                files = parse_webdav_xml(resp.content)
                 if files:
-                    return files
-            except ET.ParseError as xml_err:
-                print(f"WebDAV вернул не-XML ({xml_err}), пробуем извлечь ссылки из текста...")
-                fallback_files = extract_xlsx_links_from_text(resp.text)
-                if fallback_files:
-                    print(f"Найдено файлов через запасной парсер: {len(fallback_files)}")
-                    return fallback_files
+                    print(f"Успешно получен список ({len(files)} файлов) через {url}")
+                    return [(fn, href, auth_pair) for fn, href in files]
+                else:
+                    print(f"XML получен от {url}, но .xlsx файлов внутри не найдено.")
+            elif resp.status_code in (200, 207):
+                # Если Content-Type не указан как xml, но тело начинается с <?xml
+                if resp.text.lstrip().startswith("<?xml"):
+                    files = parse_webdav_xml(resp.content)
+                    if files:
+                        return [(fn, href, auth_pair) for fn, href in files]
+        except Exception as e:
+            print(f"Ошибка при запросе {url}: {e}")
 
-        # Если WebDAV вернул HTML-заглушку без файлов — пробуем публичную веб-страницу папки
-        pub_resp = requests.get(PUBLIC_SHARE_URL, headers=BROWSER_HEADERS, timeout=15)
-        if pub_resp.status_code == 200:
-            pub_files = extract_xlsx_links_from_text(pub_resp.text)
-            if pub_files:
-                print(f"Найдено файлов на публичной странице облака: {len(pub_files)}")
-                return pub_files
-            print("HTML публичной страницы (начало):", pub_resp.text[:300].replace("\n", " "))
+    return []
 
-        return []
-    except Exception as e:
-        print("Ошибка получения списка файлов из облака:", e)
-        return []
-
-def download_cloud_file(href):
-    """Скачивает конкретный Excel-файл по WebDAV href"""
+def download_cloud_file(href, auth_pair):
+    """Скачивает конкретный Excel-файл по WebDAV href с нужной авторизацией"""
     if href.startswith("http"):
         url = href
     else:
-        url = "https://cloud.ivpek.ru" + href
-    r = requests.get(url, auth=(CLOUD_SHARE_TOKEN, ""), headers=BROWSER_HEADERS, timeout=20)
+        url = CLOUD_BASE + href
+    r = requests.get(url, auth=auth_pair, headers=COMMON_HEADERS, timeout=20)
     if r.status_code == 200:
         return r.content
     print(f"Не удалось скачать файл {url}: HTTP {r.status_code}")
@@ -300,8 +271,8 @@ def sync_from_college_cloud():
 
     files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
 
-    for filename, href in files:
-        content = download_cloud_file(href)
+    for filename, href, auth_pair in files:
+        content = download_cloud_file(href, auth_pair)
         if not content:
             continue
         parsed = parse_excel_bytes(content, filename)
