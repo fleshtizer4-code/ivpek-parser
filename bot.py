@@ -5,10 +5,14 @@ import time
 import json
 import asyncio
 import requests
+import urllib3.util.connection
 import openpyxl
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from aiohttp import web
+
+# Принудительно используем IPv4, так как Render не поддерживает исходящий IPv6 (убирает Errno 101 для ntfy.sh)
+urllib3.util.connection.HAS_IPV6 = False
 
 GIST_ID = os.environ["GIST_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
@@ -44,7 +48,7 @@ def send_push_notification(title, message):
     if not NTFY_TOPIC:
         return
     try:
-        requests.post(
+        res = requests.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
             data=message.encode("utf-8"),
             headers={
@@ -52,8 +56,12 @@ def send_push_notification(title, message):
                 "Priority": "high",
                 "Tags": "warning,school"
             },
-            timeout=5
+            timeout=10
         )
+        if res.status_code == 200:
+            print(f"Пуш успешно отправлен в ntfy ({NTFY_TOPIC})")
+        else:
+            print(f"Ошибка ntfy ({res.status_code}):", res.text[:200])
     except Exception as e:
         print("Ошибка отправки пуша:", e)
 
@@ -102,11 +110,8 @@ def parse_webdav_xml(xml_bytes):
 def list_cloud_excel_files():
     """Пробует стандартные WebDAV-эндпоинты ownCloud / oCIS для публичной папки"""
     candidates = [
-        # 1. Новый стандартный WebDAV для публичных ссылок в ownCloud Infinite Scale (oCIS)
         (f"{CLOUD_BASE}/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
-        # 2. Классический WebDAV с X-Requested-With
         (f"{CLOUD_BASE}/public.php/webdav/", (CLOUD_SHARE_TOKEN, "")),
-        # 3. Альтернативный путь remote.php/dav
         (f"{CLOUD_BASE}/remote.php/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
     ]
 
@@ -130,7 +135,6 @@ def list_cloud_excel_files():
                 else:
                     print(f"XML получен от {url}, но .xlsx файлов внутри не найдено.")
             elif resp.status_code in (200, 207):
-                # Если Content-Type не указан как xml, но тело начинается с <?xml
                 if resp.text.lstrip().startswith("<?xml"):
                     files = parse_webdav_xml(resp.content)
                     if files:
