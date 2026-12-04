@@ -19,7 +19,7 @@ NTFY_TOPIC = "ugscli"
 
 CLOUD_SHARE_TOKEN = "nUhzqJPHwsLtOtG"
 CLOUD_BASE = "https://cloud.ivpek.ru"
-MY_GROUP = "201"  # Для этой группы приходят пуш-уведомления
+MY_GROUP = "201"
 
 MSK = timezone(timedelta(hours=3))
 LAST_TRIGGER_TS = 0.0
@@ -42,6 +42,8 @@ COMMON_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "X-Requested-With": "XMLHttpRequest",
 }
+
+GROUP_RE = re.compile(r"^\d{3}(?:-[А-Яа-яA-Za-z0-9]+)?$")
 
 def send_push_notification(title, message):
     if not NTFY_TOPIC:
@@ -70,7 +72,6 @@ def get_gist_data():
         content = r.json()["files"]["schedule_201.json"]["content"]
         try:
             raw = json.loads(content)
-            # Миграция со старого одногруппового формата на мультигрупповой
             if isinstance(raw, dict) and "groups" not in raw:
                 return {"groups": {MY_GROUP: raw}}
             return raw if isinstance(raw, dict) else {"groups": {}}
@@ -93,7 +94,6 @@ def save_gist_data(data):
         print(f"Ошибка сохранения Gist ({res.status_code}):", res.text[:200])
 
 def cleanup_old_dates(db):
-    """Удаляет прошедшие даты (оставляет сегодня и будущие дни)"""
     now = datetime.now(MSK)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     groups = db.get("groups", {})
@@ -174,113 +174,162 @@ def clean_room(val):
         s = s[:-2]
     return s if s and s.lower() != "nan" else "—"
 
-def parse_all_groups_from_excel(file_bytes, filename):
-    """Извлекает расписание для ВСЕХ групп, найденных в листе Excel"""
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    ws = wb.active
-
-    is_change = bool(re.search(r"изменен", filename, re.I))
-    date_str = ""
-    date_key = ""
-
-    for r in range(1, min(15, ws.max_row + 1)):
-        for c in range(1, min(15, ws.max_column + 1)):
-            val = str(ws.cell(r, c).value or "")
-            if re.search(r"ИЗМЕНЕНИЕ", val, re.I):
-                is_change = True
-            m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", val)
-            if m:
-                day_num = int(m.group(1))
-                month_num = int(m.group(2))
-                if 1 <= month_num <= 12:
-                    month_word = MONTHS_GENITIVE[month_num]
-                    date_key = f"{day_num} {month_word}"
-                    day_match = re.search(r"\(([а-яА-ЯёЁ]+)\)", val)
-                    weekday_part = f" ({day_match.group(1).capitalize()})" if day_match else ""
-                    date_str = f"{day_num} {month_word}{weekday_part}"
-                    break
-        if date_key:
-            break
-
-    if not date_key:
-        m_fn = re.search(r"(\d{1,2})\s+([а-яё]+)", filename, re.I)
-        if m_fn:
-            day_num = int(m_fn.group(1))
-            month_word = m_fn.group(2).lower()
+def extract_date_from_text(text):
+    """Извлекает (date_key, date_str) из строки вида 'НА 04.12.2026 (ПЯТНИЦА)' или '4 декабря'"""
+    if not text:
+        return None, None
+    m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", text)
+    if m:
+        day_num = int(m.group(1))
+        month_num = int(m.group(2))
+        if 1 <= month_num <= 12:
+            month_word = MONTHS_GENITIVE[month_num]
             date_key = f"{day_num} {month_word}"
-            date_str = date_key
+            day_match = re.search(r"\(([а-яА-ЯёЁ]+)\)", text)
+            weekday_part = f" ({day_match.group(1).capitalize()})" if day_match else ""
+            date_str = f"{day_num} {month_word}{weekday_part}"
+            return date_key, date_str
 
-    if not date_key:
-        return None
+    m_word = re.search(r"(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)", text, re.I)
+    if m_word:
+        day_num = int(m_word.group(1))
+        month_word = m_word.group(2).lower()
+        date_key = f"{day_num} {month_word}"
+        day_match = re.search(r"\(([а-яА-ЯёЁ]+)\)", text)
+        weekday_part = f" ({day_match.group(1).capitalize()})" if day_match else ""
+        date_str = f"{date_key}{weekday_part}"
+        return date_key, date_str
 
-    # Ищем все ячейки с номерами групп (например: 101, 201, 302, 201-А и т.п.)
-    group_headers = []
-    for r in range(1, ws.max_row + 1):
-        for c in range(2, ws.max_column + 1):
-            cell_val = str(ws.cell(r, c).value or "").strip()
-            if cell_val.endswith(".0"):
-                cell_val = cell_val[:-2]
-            # Номер группы в колледже: 3 цифры (иногда с буквой через дефис), не кабинет и не часы
-            if re.fullmatch(r"\d{3}(?:-[А-Яа-яA-Za-z0-9]+)?", cell_val):
-                # Проверяем, что ниже этой строки идут коды пар (1/2, 3/4...)
-                has_pairs_below = any(
-                    str(ws.cell(rr, 1).value or "").strip() in PAIR_MAP
-                    for rr in range(r + 1, min(r + 4, ws.max_row + 1))
-                )
-                if has_pairs_below:
-                    group_headers.append((cell_val, r, c))
+    return None, None
 
-    if not group_headers:
-        return None
+def norm_cell_str(val):
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
 
-    groups_result = {}
-    for group_name, group_row, group_col in group_headers:
-        lessons = []
-        for r in range(group_row + 1, min(group_row + 10, ws.max_row + 1)):
-            pair_code = str(ws.cell(r, 1).value or "").strip()
-            if pair_code not in PAIR_MAP:
-                if any(re.fullmatch(r"\d{3}(?:-[А-Яа-яA-Za-z0-9]+)?", str(ws.cell(r, col).value or "").strip().removesuffix(".0")) for col in range(2, 10)):
-                    break
+def is_group_header_row(ws, r):
+    """Проверяет, является ли строка r строкой заголовков групп (содержит >=2 номеров групп и не является строкой пары)"""
+    pair_code = norm_cell_str(ws.cell(r, 1).value)
+    if pair_code in PAIR_MAP:
+        return False
+    found = 0
+    for c in range(2, ws.max_column + 1):
+        v = norm_cell_str(ws.cell(r, c).value)
+        if GROUP_RE.fullmatch(v):
+            found += 1
+    return found >= 1 and any(
+        norm_cell_str(ws.cell(rr, 1).value) in PAIR_MAP
+        for rr in range(r + 1, min(r + 4, ws.max_row + 1))
+    )
+
+def parse_all_groups_from_excel(file_bytes, filename):
+    """Извлекает расписание для ВСЕХ групп со всех листов Excel"""
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    file_is_change = bool(re.search(r"изменен", filename, re.I))
+    fn_date_key, fn_date_str = extract_date_from_text(filename)
+
+    # Возвращает список записей: [{"dateKey": ..., "dateStr": ..., "isChange": ..., "groups": {grp: lessons}}]
+    results = []
+
+    for ws in wb.worksheets:
+        sheet_is_change = file_is_change
+        sheet_date_key, sheet_date_str = extract_date_from_text(ws.title)
+        if not sheet_date_key:
+            sheet_date_key, sheet_date_str = fn_date_key, fn_date_str
+
+        # Собираем все даты по строкам листа (на случай, если в одном листе несколько дней или дата стоит правее 15-го столбца)
+        row_dates = {}
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                val = str(ws.cell(r, c).value or "")
+                if not val.strip():
+                    continue
+                if re.search(r"ИЗМЕНЕНИЕ", val, re.I):
+                    sheet_is_change = True
+                dk, ds = extract_date_from_text(val)
+                if dk:
+                    row_dates[r] = (dk, ds)
+                    if not sheet_date_key:
+                        sheet_date_key, sheet_date_str = dk, ds
+
+        # Ищем все заголовки групп по всему листу
+        group_headers = []
+        for r in range(1, ws.max_row + 1):
+            pair_code = norm_cell_str(ws.cell(r, 1).value)
+            if pair_code in PAIR_MAP:
                 continue
+            for c in range(2, ws.max_column + 1):
+                cell_val = norm_cell_str(ws.cell(r, c).value)
+                if GROUP_RE.fullmatch(cell_val):
+                    has_pairs_below = any(
+                        norm_cell_str(ws.cell(rr, 1).value) in PAIR_MAP
+                        for rr in range(r + 1, min(r + 4, ws.max_row + 1))
+                    )
+                    if has_pairs_below:
+                        # Ищем ближайшую дату выше этой строки (или берём общую дату листа/файла)
+                        best_dk, best_ds = sheet_date_key, sheet_date_str
+                        earlier_date_rows = [dr for dr in row_dates.keys() if dr <= r]
+                        if earlier_date_rows:
+                            nearest_r = max(earlier_date_rows)
+                            best_dk, best_ds = row_dates[nearest_r]
+                        if best_dk:
+                            group_headers.append((cell_val, r, c, best_dk, best_ds))
 
-            subj_raw = ws.cell(r, group_col).value
-            if not subj_raw or str(subj_raw).strip().lower() in ("", "nan", "none"):
-                continue
+        if not group_headers:
+            continue
 
-            subj_lines = [line.strip() for line in str(subj_raw).split("\n") if line.strip()]
-            subject_clean = " ".join(subj_lines)
+        # Группируем найденное по дате (dateKey)
+        by_date = {}
+        for group_name, group_row, group_col, dk, ds in group_headers:
+            lessons = []
+            for r in range(group_row + 1, min(group_row + 12, ws.max_row + 1)):
+                pair_code = norm_cell_str(ws.cell(r, 1).value)
+                if pair_code not in PAIR_MAP:
+                    # Останавливаемся только если началась новая строка с заголовками групп
+                    if is_group_header_row(ws, r):
+                        break
+                    continue
 
-            room_raw = ws.cell(r, group_col + 1).value
-            room_clean = clean_room(room_raw)
+                subj_raw = ws.cell(r, group_col).value
+                if not subj_raw or str(subj_raw).strip().lower() in ("", "nan", "none"):
+                    continue
 
-            num_str, default_start, default_end = PAIR_MAP[pair_code]
+                subj_lines = [line.strip() for line in str(subj_raw).split("\n") if line.strip()]
+                subject_clean = " ".join(subj_lines)
 
-            time_cell = str(ws.cell(r, 2).value or "").strip()
-            tm = re.search(r"(\d{1,2})[.:](\d{2})\s*[-–—]\s*(\d{1,2})[.:](\d{2})", time_cell)
-            if tm:
-                start_t = f"{int(tm.group(1)):02d}:{tm.group(2)}"
-                end_t = f"{int(tm.group(3)):02d}:{tm.group(4)}"
-            else:
-                start_t, end_t = default_start, default_end
+                room_raw = ws.cell(r, group_col + 1).value
+                room_clean = clean_room(room_raw)
 
-            lessons.append({
-                "num": num_str,
-                "subject": subject_clean,
-                "room": room_clean,
-                "start": start_t,
-                "end": end_t,
-                "isChanged": is_change
-            })
+                num_str, default_start, default_end = PAIR_MAP[pair_code]
 
-        if lessons:
-            groups_result[group_name] = lessons
+                time_cell = norm_cell_str(ws.cell(r, 2).value)
+                tm = re.search(r"(\d{1,2})[.:](\d{2})\s*[-–—]\s*(\d{1,2})[.:](\d{2})", time_cell)
+                if tm:
+                    start_t = f"{int(tm.group(1)):02d}:{tm.group(2)}"
+                    end_t = f"{int(tm.group(3)):02d}:{tm.group(4)}"
+                else:
+                    start_t, end_t = default_start, default_end
 
-    return {
-        "dateKey": date_key,
-        "dateStr": date_str,
-        "isChange": is_change,
-        "groups": groups_result
-    }
+                lessons.append({
+                    "num": num_str,
+                    "subject": subject_clean,
+                    "room": room_clean,
+                    "start": start_t,
+                    "end": end_t,
+                    "isChanged": sheet_is_change
+                })
+
+            if lessons:
+                if dk not in by_date:
+                    by_date[dk] = {"dateKey": dk, "dateStr": ds, "isChange": sheet_is_change, "groups": {}}
+                by_date[dk]["groups"][group_name] = lessons
+
+        results.extend(by_date.values())
+
+    return results
 
 def sync_from_college_cloud():
     files = list_cloud_excel_files()
@@ -301,30 +350,31 @@ def sync_from_college_cloud():
         content = download_cloud_file(href, auth_pair)
         if not content:
             continue
-        parsed = parse_all_groups_from_excel(content, filename)
-        if not parsed or not parsed["groups"]:
+        parsed_list = parse_all_groups_from_excel(content, filename)
+        if not parsed_list:
             continue
 
-        key = parsed["dateKey"]
-        for grp_name, new_lessons in parsed["groups"].items():
-            if grp_name not in db["groups"]:
-                db["groups"][grp_name] = {}
+        for parsed in parsed_list:
+            key = parsed["dateKey"]
+            for grp_name, new_lessons in parsed["groups"].items():
+                if grp_name not in db["groups"]:
+                    db["groups"][grp_name] = {}
 
-            old_entry = db["groups"][grp_name].get(key)
-            old_lessons = old_entry.get("lessons", []) if old_entry else []
+                old_entry = db["groups"][grp_name].get(key)
+                old_lessons = old_entry.get("lessons", []) if old_entry else []
 
-            if old_lessons != new_lessons:
-                db["groups"][grp_name][key] = {
-                    "dateStr": parsed["dateStr"],
-                    "lessons": new_lessons
-                }
-                changed_any = True
-                print(f"[{grp_name}] Обновлено из '{filename}' -> {key} ({len(new_lessons)} пар)")
+                if old_lessons != new_lessons:
+                    db["groups"][grp_name][key] = {
+                        "dateStr": parsed["dateStr"],
+                        "lessons": new_lessons
+                    }
+                    changed_any = True
+                    print(f"[{grp_name}] Обновлено из '{filename}' -> {key} ({len(new_lessons)} пар)")
 
-                if grp_name == MY_GROUP:
-                    lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
-                    title = f"⚡ Изменение на {key}!" if parsed["isChange"] else f"📅 Расписание на {key}"
-                    send_push_notification(title, "\n".join(lines))
+                    if grp_name == MY_GROUP:
+                        lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
+                        title = f"⚡ Изменение на {key}!" if parsed["isChange"] else f"📅 Расписание на {key}"
+                        send_push_notification(title, "\n".join(lines))
 
     if changed_any:
         db["updatedAt"] = datetime.now(MSK).strftime("%d.%m %H:%M")
