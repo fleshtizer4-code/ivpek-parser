@@ -29,6 +29,10 @@ MONTHS_GENITIVE = [
     "июля", "августа", "сентября", "октября", "ноября", "декабря"
 ]
 
+WEEKDAYS_RU = [
+    "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"
+]
+
 PAIR_MAP = {
     "1/2": ("1", "08:00", "09:35"),
     "3/4": ("2", "09:45", "11:20"),
@@ -73,11 +77,14 @@ def get_gist_data():
         try:
             raw = json.loads(content)
             if isinstance(raw, dict) and "groups" not in raw:
-                return {"groups": {MY_GROUP: raw}}
-            return raw if isinstance(raw, dict) else {"groups": {}}
+                return {"groups": {MY_GROUP: raw}, "weeklyBase": {}}
+            if isinstance(raw, dict):
+                raw.setdefault("groups", {})
+                raw.setdefault("weeklyBase", {})
+                return raw
         except Exception:
-            return {"groups": {}}
-    return {"groups": {}}
+            pass
+    return {"groups": {}, "weeklyBase": {}}
 
 def save_gist_data(data):
     url = f"https://api.github.com/gists/{GIST_ID}"
@@ -93,6 +100,35 @@ def save_gist_data(data):
     if res.status_code != 200:
         print(f"Ошибка сохранения Gist ({res.status_code}):", res.text[:200])
 
+def parse_date_key_to_dt(date_key):
+    parts = date_key.strip().split()
+    if len(parts) < 2:
+        return None
+    try:
+        day_num = int(parts[0])
+        month_word = parts[1].lower()
+        if month_word not in MONTHS_GENITIVE:
+            return None
+        month_num = MONTHS_GENITIVE.index(month_word)
+        now = datetime.now(MSK)
+        year = now.year
+        if now.month == 12 and month_num == 1:
+            year += 1
+        elif now.month == 1 and month_num == 12:
+            year -= 1
+        return datetime(year, month_num, day_num, tzinfo=MSK)
+    except Exception:
+        return None
+
+def get_weekday_name(date_key, date_str=""):
+    m = re.search(r"\(([а-яА-ЯёЁ]+)\)", date_str or "")
+    if m:
+        return m.group(1).capitalize()
+    dt = parse_date_key_to_dt(date_key)
+    if dt:
+        return WEEKDAYS_RU[dt.weekday()]
+    return ""
+
 def cleanup_old_dates(db):
     now = datetime.now(MSK)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -102,63 +138,74 @@ def cleanup_old_dates(db):
         if not isinstance(dates_dict, dict):
             continue
         for date_key in list(dates_dict.keys()):
-            parts = date_key.strip().split()
-            if len(parts) < 2:
-                continue
-            try:
-                day_num = int(parts[0])
-                month_word = parts[1].lower()
-                if month_word not in MONTHS_GENITIVE:
-                    continue
-                month_num = MONTHS_GENITIVE.index(month_word)
-                year = now.year
-                if now.month == 12 and month_num == 1:
-                    year += 1
-                elif now.month == 1 and month_num == 12:
-                    year -= 1
-                dt = datetime(year, month_num, day_num, tzinfo=MSK)
-                if dt < today_start:
-                    del dates_dict[date_key]
-            except Exception:
-                continue
+            dt = parse_date_key_to_dt(date_key)
+            if dt and dt < today_start:
+                del dates_dict[date_key]
 
 def parse_webdav_xml(xml_bytes):
     root = ET.fromstring(xml_bytes)
     files = []
+    folders = []
     for response in root.findall(".//{DAV:}response"):
         href_el = response.find("{DAV:}href")
         if href_el is None or not href_el.text:
             continue
-        href = requests.utils.unquote(href_el.text)
+        raw_href = href_el.text.strip()
+        href = requests.utils.unquote(raw_href)
         if href.lower().endswith(".xlsx"):
             filename = href.rstrip("/").split("/")[-1]
-            if filename.startswith("~$"):
-                continue
-            files.append((filename, href_el.text.strip()))
-    return files
+            if not filename.startswith("~$"):
+                files.append((filename, raw_href))
+        elif raw_href.endswith("/"):
+            folders.append(raw_href)
+    return files, folders
 
 def list_cloud_excel_files():
+    """Сканирует корень облака и все вложенные подпапки на наличие .xlsx файлов"""
     candidates = [
         (f"{CLOUD_BASE}/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
         (f"{CLOUD_BASE}/public.php/webdav/", (CLOUD_SHARE_TOKEN, "")),
         (f"{CLOUD_BASE}/remote.php/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
     ]
-    for url, auth_pair in candidates:
+
+    for base_url, auth_pair in candidates:
         try:
-            resp = requests.request(
-                "PROPFIND",
-                url,
-                auth=auth_pair,
-                headers={**COMMON_HEADERS, "Depth": "1", "Content-Type": "application/xml"},
-                timeout=15
-            )
-            ctype = resp.headers.get("Content-Type", "")
-            if resp.status_code in (200, 207) and ("xml" in ctype.lower() or resp.text.lstrip().startswith("<?xml")):
-                files = parse_webdav_xml(resp.content)
-                if files:
-                    return [(fn, href, auth_pair) for fn, href in files]
+            # Сначала пробуем Depth: infinity, чтобы сразу захватить все вложенные папки
+            for depth in ("infinity", "1"):
+                resp = requests.request(
+                    "PROPFIND",
+                    base_url,
+                    auth=auth_pair,
+                    headers={**COMMON_HEADERS, "Depth": depth, "Content-Type": "application/xml"},
+                    timeout=15
+                )
+                ctype = resp.headers.get("Content-Type", "")
+                if resp.status_code in (200, 207) and ("xml" in ctype.lower() or resp.text.lstrip().startswith("<?xml")):
+                    files, folders = parse_webdav_xml(resp.content)
+                    # Если Depth: infinity не вернул подпапки, обходим найденные папки вручную
+                    if depth == "1" and len(folders) > 1:
+                        seen_hrefs = {f[1] for f in files}
+                        for folder_href in folders:
+                            sub_url = folder_href if folder_href.startswith("http") else CLOUD_BASE + folder_href
+                            if sub_url.rstrip("/") == base_url.rstrip("/"):
+                                continue
+                            sub_resp = requests.request(
+                                "PROPFIND",
+                                sub_url,
+                                auth=auth_pair,
+                                headers={**COMMON_HEADERS, "Depth": "1", "Content-Type": "application/xml"},
+                                timeout=15
+                            )
+                            if sub_resp.status_code in (200, 207):
+                                sub_files, _ = parse_webdav_xml(sub_resp.content)
+                                for fn, fh in sub_files:
+                                    if fh not in seen_hrefs:
+                                        seen_hrefs.add(fh)
+                                        files.append((fn, fh))
+                    if files:
+                        return [(fn, href, auth_pair) for fn, href in files]
         except Exception as e:
-            print(f"Ошибка при запросе {url}: {e}")
+            print(f"Ошибка при запросе {base_url}: {e}")
     return []
 
 def download_cloud_file(href, auth_pair):
@@ -323,7 +370,7 @@ def parse_all_groups_from_excel(file_bytes, filename):
     return results
 
 def merge_lessons(base_lessons, change_lessons):
-    """Накладывает точечные замены из файла 'Изменение' поверх основного расписания дня"""
+    """Накладывает точечные замены поверх имеющихся пар дня"""
     if not base_lessons:
         return change_lessons
 
@@ -331,13 +378,34 @@ def merge_lessons(base_lessons, change_lessons):
     for ch in change_lessons:
         num = str(ch["num"])
         subj_low = ch["subject"].strip().lower()
-        # Если в файле изменений указана отмена пары ("нет", "отмена", "-") — убираем её из расписания
         if subj_low in ("нет", "отмена", "отменена", "-", "—"):
             by_num.pop(num, None)
         else:
             by_num[num] = dict(ch)
 
     return sorted(by_num.values(), key=lambda x: int(x["num"]))
+
+def update_weekly_template(db, grp_name, weekday_name, lessons, is_change):
+    """Сохраняет и дополняет базовую сетку пар группы по дням недели (Пн..Сб)"""
+    if not weekday_name or not lessons:
+        return
+    weekly = db.setdefault("weeklyBase", {})
+    grp_week = weekly.setdefault(grp_name, {})
+    existing = grp_week.get(weekday_name, [])
+
+    if not is_change:
+        # Основное расписание полностью задаёт шаблон дня недели
+        clean_base = [{**l, "isChanged": False} for l in lessons]
+        grp_week[weekday_name] = clean_base
+    else:
+        # Изменение дополняет неизвестные номера пар в шаблоне дня недели
+        by_num = {str(l["num"]): dict(l) for l in existing}
+        for l in lessons:
+            num = str(l["num"])
+            subj_low = l["subject"].strip().lower()
+            if num not in by_num and subj_low not in ("нет", "отмена", "отменена", "-", "—"):
+                by_num[num] = {**l, "isChanged": False}
+        grp_week[weekday_name] = sorted(by_num.values(), key=lambda x: int(x["num"]))
 
 def sync_from_college_cloud():
     files = list_cloud_excel_files()
@@ -347,17 +415,16 @@ def sync_from_college_cloud():
 
     print("Файлы в облаке:", [f[0] for f in files])
     db = get_gist_data()
-    if "groups" not in db:
-        db["groups"] = {}
+    db.setdefault("groups", {})
+    db.setdefault("weeklyBase", {})
 
     cleanup_old_dates(db)
     changed_any = False
 
-    # Сначала собираем в памяти полную картину за текущий проход:
-    # сначала базовые расписания, затем поверх них накладываем "Изменения"
+    # Сначала базовые расписания, затем изменения
     files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
 
-    merged_snapshot = {}  # {grp_name: {dateKey: {"dateStr": ..., "lessons": [...], "isChange": bool}}}
+    merged_snapshot = {}
 
     for filename, href, auth_pair in files:
         content = download_cloud_file(href, auth_pair)
@@ -381,7 +448,6 @@ def sync_from_college_cloud():
                         "isChange": is_ch
                     }
                 else:
-                    # Поверх основного расписания накладываем только изменённые пары
                     combined = merge_lessons(merged_snapshot[grp_name][key]["lessons"], lessons)
                     merged_snapshot[grp_name][key]["lessons"] = combined
                     merged_snapshot[grp_name][key]["isChange"] = True
@@ -393,20 +459,31 @@ def sync_from_college_cloud():
             db["groups"][grp_name] = {}
 
         for key, info in dates_map.items():
+            weekday_name = get_weekday_name(key, info["dateStr"])
+            # Обновляем недельный шаблон этой группы
+            update_weekly_template(db, grp_name, weekday_name, info["lessons"], info["isChange"])
+
+            # Берём существующие пары дня из Gist или из недельного шаблона, чтобы не потерять незаменённые пары
             old_entry = db["groups"][grp_name].get(key)
             old_lessons = old_entry.get("lessons", []) if old_entry else []
-            new_lessons = info["lessons"]
+            weekly_lessons = db.get("weeklyBase", {}).get(grp_name, {}).get(weekday_name, [])
 
-            if old_lessons != new_lessons:
+            base_for_day = old_lessons if old_lessons else weekly_lessons
+            if info["isChange"] and base_for_day:
+                final_lessons = merge_lessons(base_for_day, info["lessons"])
+            else:
+                final_lessons = info["lessons"]
+
+            if old_lessons != final_lessons:
                 db["groups"][grp_name][key] = {
                     "dateStr": info["dateStr"],
-                    "lessons": new_lessons
+                    "lessons": final_lessons
                 }
                 changed_any = True
-                print(f"[{grp_name}] Обновлено -> {key} ({len(new_lessons)} пар)")
+                print(f"[{grp_name}] Обновлено -> {key} ({len(final_lessons)} пар)")
 
                 if grp_name == MY_GROUP:
-                    lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
+                    lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in final_lessons]
                     title = f"⚡ Изменение на {key}!" if info["isChange"] else f"📅 Расписание на {key}"
                     send_push_notification(title, "\n".join(lines))
 
