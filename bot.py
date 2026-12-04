@@ -1,6 +1,7 @@
 import os
 import re
 import io
+import time
 import json
 import asyncio
 import requests
@@ -15,9 +16,11 @@ NTFY_TOPIC = "ugscli"
 
 CLOUD_SHARE_TOKEN = "nUhzqJPHwsLtOtG"
 WEBDAV_URL = "https://cloud.ivpek.ru/public.php/webdav/"
+PUBLIC_SHARE_URL = f"https://cloud.ivpek.ru/s/{CLOUD_SHARE_TOKEN}"
 TARGET_GROUP = "201"
 
 MSK = timezone(timedelta(hours=3))
+LAST_TRIGGER_TS = 0.0
 
 MONTHS_GENITIVE = [
     "", "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -31,6 +34,10 @@ PAIR_MAP = {
     "7/8": ("4", "13:45", "15:20"),
     "9/10": ("5", "15:30", "17:05"),
     "11/12": ("6", "17:15", "18:50"),
+}
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 }
 
 def send_push_notification(title, message):
@@ -72,36 +79,92 @@ def save_gist_data(data):
             }
         }
     }
-    requests.patch(url, headers=headers, json=payload, timeout=10)
+    res = requests.patch(url, headers=headers, json=payload, timeout=10)
+    if res.status_code != 200:
+        print(f"Ошибка сохранения Gist ({res.status_code}):", res.text[:200])
+
+def extract_xlsx_links_from_text(text):
+    """Запасной парсер ссылок на .xlsx из HTML или повреждённого XML"""
+    files = []
+    seen = set()
+
+    # 1. Ищем href="..." или <d:href>...</d:href> заканчивающиеся на .xlsx
+    patterns = [
+        r'<[^>]*href[^>]*>([^<]+\.xlsx)</[^>]*href>',
+        r'href=["\']([^"\']+\.xlsx(?:\?[^"\']*)?)["\']',
+        r'(/public\.php/webdav/[^"\'<>\s]+\.xlsx)',
+    ]
+    for pat in patterns:
+        for match in re.findall(pat, text, flags=re.I):
+            unquoted = requests.utils.unquote(match).replace("&amp;", "&")
+            clean_path = unquoted.split("?")[0]
+            filename = clean_path.rstrip("/").split("/")[-1]
+            if not filename or filename.startswith("~$") or filename in seen:
+                continue
+            seen.add(filename)
+            if unquoted.startswith("http"):
+                href = unquoted
+            elif unquoted.startswith("/"):
+                href = unquoted
+            else:
+                href = f"/public.php/webdav/{filename}"
+            files.append((filename, href))
+
+    # 2. Если в HTML Nextcloud имена файлов лежат в атрибутах data-file="...xlsx"
+    for fn_raw in re.findall(r'data-file=["\']([^"\']+\.xlsx)["\']', text, flags=re.I):
+        filename = requests.utils.unquote(fn_raw).replace("&amp;", "&").strip()
+        if filename and not filename.startswith("~$") and filename not in seen:
+            seen.add(filename)
+            encoded_fn = requests.utils.quote(filename)
+            files.append((filename, f"/public.php/webdav/{encoded_fn}"))
+
+    return files
 
 def list_cloud_excel_files():
-    """Получает список всех .xlsx файлов из публичной папки облака колледжа через WebDAV"""
+    """Получает список всех .xlsx файлов из публичной папки облака колледжа"""
     try:
         resp = requests.request(
             "PROPFIND",
             WEBDAV_URL,
             auth=(CLOUD_SHARE_TOKEN, ""),
-            headers={"Depth": "1"},
+            headers={**BROWSER_HEADERS, "Depth": "1"},
             timeout=15
         )
-        if resp.status_code not in (200, 207):
-            print(f"Ошибка WebDAV PROPFIND: {resp.status_code}")
-            return []
+        print(f"WebDAV статус: {resp.status_code}, Content-Type: {resp.headers.get('Content-Type', '')}")
 
-        root = ET.fromstring(resp.content)
-        files = []
-        for response in root.findall(".//{DAV:}response"):
-            href_el = response.find("{DAV:}href")
-            if href_el is None or not href_el.text:
-                continue
-            href = requests.utils.unquote(href_el.text)
-            if href.lower().endswith(".xlsx"):
-                filename = href.rstrip("/").split("/")[-1]
-                # Пропускаем временные файлы Excel (~$...)
-                if filename.startswith("~$"):
-                    continue
-                files.append((filename, href))
-        return files
+        if resp.status_code in (200, 207):
+            try:
+                root = ET.fromstring(resp.content)
+                files = []
+                for response in root.findall(".//{DAV:}response"):
+                    href_el = response.find("{DAV:}href")
+                    if href_el is None or not href_el.text:
+                        continue
+                    href = requests.utils.unquote(href_el.text)
+                    if href.lower().endswith(".xlsx"):
+                        filename = href.rstrip("/").split("/")[-1]
+                        if filename.startswith("~$"):
+                            continue
+                        files.append((filename, href))
+                if files:
+                    return files
+            except ET.ParseError as xml_err:
+                print(f"WebDAV вернул не-XML ({xml_err}), пробуем извлечь ссылки из текста...")
+                fallback_files = extract_xlsx_links_from_text(resp.text)
+                if fallback_files:
+                    print(f"Найдено файлов через запасной парсер: {len(fallback_files)}")
+                    return fallback_files
+
+        # Если WebDAV вернул HTML-заглушку без файлов — пробуем публичную веб-страницу папки
+        pub_resp = requests.get(PUBLIC_SHARE_URL, headers=BROWSER_HEADERS, timeout=15)
+        if pub_resp.status_code == 200:
+            pub_files = extract_xlsx_links_from_text(pub_resp.text)
+            if pub_files:
+                print(f"Найдено файлов на публичной странице облака: {len(pub_files)}")
+                return pub_files
+            print("HTML публичной страницы (начало):", pub_resp.text[:300].replace("\n", " "))
+
+        return []
     except Exception as e:
         print("Ошибка получения списка файлов из облака:", e)
         return []
@@ -112,9 +175,10 @@ def download_cloud_file(href):
         url = href
     else:
         url = "https://cloud.ivpek.ru" + href
-    r = requests.get(url, auth=(CLOUD_SHARE_TOKEN, ""), timeout=20)
+    r = requests.get(url, auth=(CLOUD_SHARE_TOKEN, ""), headers=BROWSER_HEADERS, timeout=20)
     if r.status_code == 200:
         return r.content
+    print(f"Не удалось скачать файл {url}: HTTP {r.status_code}")
     return None
 
 def clean_room(val):
@@ -133,7 +197,6 @@ def parse_excel_bytes(file_bytes, filename):
     date_str = ""
     date_key = ""
 
-    # Ищем дату в верхних 12 строках (например: "НА 03.12.2026 (ЧЕТВЕРГ)")
     for r in range(1, min(15, ws.max_row + 1)):
         for c in range(1, min(15, ws.max_column + 1)):
             val = str(ws.cell(r, c).value or "")
@@ -153,7 +216,6 @@ def parse_excel_bytes(file_bytes, filename):
         if date_key:
             break
 
-    # Если в шапке дата не нашлась, пробуем вытащить из имени файла ("Изменение на 3 декабря.xlsx")
     if not date_key:
         m_fn = re.search(r"(\d{1,2})\s+([а-яё]+)", filename, re.I)
         if m_fn:
@@ -165,7 +227,6 @@ def parse_excel_bytes(file_bytes, filename):
     if not date_key:
         return None
 
-    # Ищем ячейку с номером нашей группы ("201")
     group_row = None
     group_col = None
     for r in range(1, ws.max_row + 1):
@@ -184,11 +245,9 @@ def parse_excel_bytes(file_bytes, filename):
         return None
 
     lessons = []
-    # Читаем пары под строкой заголовка группы (обычно 6 строк: 1/2 .. 11/12)
     for r in range(group_row + 1, min(group_row + 10, ws.max_row + 1)):
         pair_code = str(ws.cell(r, 1).value or "").strip()
         if pair_code not in PAIR_MAP:
-            # Если наткнулись на следующий блок групп — останавливаемся
             if any(str(ws.cell(r, col).value or "").strip().isdigit() for col in range(2, 10)):
                 break
             continue
@@ -197,7 +256,6 @@ def parse_excel_bytes(file_bytes, filename):
         if not subj_raw or str(subj_raw).strip().lower() in ("", "nan", "none"):
             continue
 
-        # Убираем лишние переносы строк внутри ячейки предмета
         subj_lines = [line.strip() for line in str(subj_raw).split("\n") if line.strip()]
         subject_clean = " ".join(subj_lines)
 
@@ -206,7 +264,6 @@ def parse_excel_bytes(file_bytes, filename):
 
         num_str, default_start, default_end = PAIR_MAP[pair_code]
 
-        # Проверяем, не указано ли во 2-м столбце нестандартное время
         time_cell = str(ws.cell(r, 2).value or "").strip()
         tm = re.search(r"(\d{1,2})[.:](\d{2})\s*[-–—]\s*(\d{1,2})[.:](\d{2})", time_cell)
         if tm:
@@ -237,10 +294,10 @@ def sync_from_college_cloud():
         print("Файлы в облаке не найдены или облако недоступно.")
         return
 
+    print("Найденные файлы:", [f[0] for f in files])
     db = get_gist_data()
     changed_any = False
 
-    # Сортируем файлы так, чтобы сначала шли обычные расписания, а поверх них накладывались "Изменения"
     files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
 
     for filename, href in files:
@@ -275,16 +332,20 @@ def sync_from_college_cloud():
         print("Новых изменений в облаке колледжа нет.")
 
 async def periodic_check():
-    await asyncio.sleep(3)
+    await asyncio.sleep(2)
     while True:
         try:
             await asyncio.to_thread(sync_from_college_cloud)
         except Exception as e:
             print("Ошибка цикла синхронизации:", e)
-        # Проверяем облако колледжа каждые 15 минут (900 сек)
         await asyncio.sleep(900)
 
 async def health_check(request):
+    global LAST_TRIGGER_TS
+    now = time.time()
+    if now - LAST_TRIGGER_TS > 120:
+        LAST_TRIGGER_TS = now
+        asyncio.create_task(asyncio.to_thread(sync_from_college_cloud))
     return web.Response(text="IVPEK Direct Excel Parser is running!")
 
 async def main():
