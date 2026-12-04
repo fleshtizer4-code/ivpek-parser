@@ -17,7 +17,11 @@ GIST_ID = os.environ["GIST_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 NTFY_TOPIC = "ugscli"
 
-CLOUD_SHARE_TOKEN = "nUhzqJPHwsLtOtG"
+# Два токена облака ИВПЭК: основное расписание + ежедневные изменения
+CLOUD_SHARES = [
+    {"token": "rmpeeCDjchcqJaB", "is_changes_folder": False},
+    {"token": "nUhzqJPHwsLtOtG", "is_changes_folder": True},
+]
 CLOUD_BASE = "https://cloud.ivpek.ru"
 MY_GROUP = "201"
 
@@ -52,26 +56,30 @@ GROUP_RE = re.compile(r"^\d{3}(?:-[А-Яа-яA-Za-z0-9]+)?$")
 def send_push_notification(title, message):
     if not NTFY_TOPIC:
         return
-    try:
-        res = requests.post(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=message.encode("utf-8"),
-            headers={
-                "Title": title.encode("utf-8"),
-                "Priority": "high",
-                "Tags": "warning,school"
-            },
-            timeout=10
-        )
-        if res.status_code == 200:
-            print(f"Пуш успешно отправлен в ntfy ({NTFY_TOPIC})")
-    except Exception as e:
-        print("Ошибка отправки пуша:", e)
+    for attempt in range(1, 4):
+        try:
+            res = requests.post(
+                f"https://ntfy.sh/{NTFY_TOPIC}",
+                data=message.encode("utf-8"),
+                headers={
+                    "Title": title.encode("utf-8"),
+                    "Priority": "high",
+                    "Tags": "warning,school"
+                },
+                timeout=(15, 20)
+            )
+            if res.status_code == 200:
+                print(f"Пуш успешно отправлен в ntfy ({NTFY_TOPIC})")
+                return
+            print(f"Попытка {attempt}: ntfy вернул HTTP {res.status_code}")
+        except Exception as e:
+            print(f"Попытка {attempt} отправки пуша не удалась: {e}")
+            time.sleep(2)
 
 def get_gist_data():
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {"Authorization": f"token {GITHUB_TOKEN}"}
-    r = requests.get(url, headers=headers, timeout=10)
+    r = requests.get(url, headers=headers, timeout=15)
     if r.status_code == 200:
         content = r.json()["files"]["schedule_201.json"]["content"]
         try:
@@ -96,7 +104,7 @@ def save_gist_data(data):
             }
         }
     }
-    res = requests.patch(url, headers=headers, json=payload, timeout=10)
+    res = requests.patch(url, headers=headers, json=payload, timeout=15)
     if res.status_code != 200:
         print(f"Ошибка сохранения Gist ({res.status_code}):", res.text[:200])
 
@@ -129,6 +137,16 @@ def get_weekday_name(date_key, date_str=""):
         return WEEKDAYS_RU[dt.weekday()]
     return ""
 
+def next_date_for_weekday(weekday_idx):
+    """Возвращает ближайшую дату (сегодня или в ближайшие 6 дней) для указанного дня недели (0=Пн .. 6=Вс)"""
+    now = datetime.now(MSK)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    delta = (weekday_idx - today_start.weekday()) % 7
+    target = today_start + timedelta(days=delta)
+    dk = f"{target.day} {MONTHS_GENITIVE[target.month]}"
+    ds = f"{dk} ({WEEKDAYS_RU[weekday_idx]})"
+    return dk, ds
+
 def cleanup_old_dates(db):
     now = datetime.now(MSK)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -160,17 +178,15 @@ def parse_webdav_xml(xml_bytes):
             folders.append(raw_href)
     return files, folders
 
-def list_cloud_excel_files():
-    """Сканирует корень облака и все вложенные подпапки на наличие .xlsx файлов"""
+def list_cloud_excel_files_for_token(share_token):
     candidates = [
-        (f"{CLOUD_BASE}/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
-        (f"{CLOUD_BASE}/public.php/webdav/", (CLOUD_SHARE_TOKEN, "")),
-        (f"{CLOUD_BASE}/remote.php/dav/public-files/{CLOUD_SHARE_TOKEN}/", ("public", CLOUD_SHARE_TOKEN)),
+        (f"{CLOUD_BASE}/dav/public-files/{share_token}/", ("public", share_token)),
+        (f"{CLOUD_BASE}/public.php/webdav/", (share_token, "")),
+        (f"{CLOUD_BASE}/remote.php/dav/public-files/{share_token}/", ("public", share_token)),
     ]
 
     for base_url, auth_pair in candidates:
         try:
-            # Сначала пробуем Depth: infinity, чтобы сразу захватить все вложенные папки
             for depth in ("infinity", "1"):
                 resp = requests.request(
                     "PROPFIND",
@@ -182,7 +198,6 @@ def list_cloud_excel_files():
                 ctype = resp.headers.get("Content-Type", "")
                 if resp.status_code in (200, 207) and ("xml" in ctype.lower() or resp.text.lstrip().startswith("<?xml")):
                     files, folders = parse_webdav_xml(resp.content)
-                    # Если Depth: infinity не вернул подпапки, обходим найденные папки вручную
                     if depth == "1" and len(folders) > 1:
                         seen_hrefs = {f[1] for f in files}
                         for folder_href in folders:
@@ -246,6 +261,11 @@ def extract_date_from_text(text):
         date_str = f"{date_key}{weekday_part}"
         return date_key, date_str
 
+    # Если в основном расписании указан только день недели (например, "ПОНЕДЕЛЬНИК", "ВТОРНИК"...)
+    for idx, wd in enumerate(WEEKDAYS_RU[:6]):
+        if re.search(rf"\b{wd}\b", text, re.I):
+            return next_date_for_weekday(idx)
+
     return None, None
 
 def norm_cell_str(val):
@@ -270,9 +290,9 @@ def is_group_header_row(ws, r):
         for rr in range(r + 1, min(r + 4, ws.max_row + 1))
     )
 
-def parse_all_groups_from_excel(file_bytes, filename):
+def parse_all_groups_from_excel(file_bytes, filename, force_change=False):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    file_is_change = bool(re.search(r"изменен", filename, re.I))
+    file_is_change = force_change or bool(re.search(r"изменен", filename, re.I))
     fn_date_key, fn_date_str = extract_date_from_text(filename)
 
     results = []
@@ -370,7 +390,7 @@ def parse_all_groups_from_excel(file_bytes, filename):
     return results
 
 def merge_lessons(base_lessons, change_lessons):
-    """Накладывает точечные замены поверх имеющихся пар дня"""
+    """Накладывает точечные замены поверх основного расписания дня"""
     if not base_lessons:
         return change_lessons
 
@@ -386,7 +406,6 @@ def merge_lessons(base_lessons, change_lessons):
     return sorted(by_num.values(), key=lambda x: int(x["num"]))
 
 def update_weekly_template(db, grp_name, weekday_name, lessons, is_change):
-    """Сохраняет и дополняет базовую сетку пар группы по дням недели (Пн..Сб)"""
     if not weekday_name or not lessons:
         return
     weekly = db.setdefault("weeklyBase", {})
@@ -394,11 +413,9 @@ def update_weekly_template(db, grp_name, weekday_name, lessons, is_change):
     existing = grp_week.get(weekday_name, [])
 
     if not is_change:
-        # Основное расписание полностью задаёт шаблон дня недели
         clean_base = [{**l, "isChanged": False} for l in lessons]
         grp_week[weekday_name] = clean_base
     else:
-        # Изменение дополняет неизвестные номера пар в шаблоне дня недели
         by_num = {str(l["num"]): dict(l) for l in existing}
         for l in lessons:
             num = str(l["num"])
@@ -408,12 +425,19 @@ def update_weekly_template(db, grp_name, weekday_name, lessons, is_change):
         grp_week[weekday_name] = sorted(by_num.values(), key=lambda x: int(x["num"]))
 
 def sync_from_college_cloud():
-    files = list_cloud_excel_files()
-    if not files:
+    all_files = []
+    for share in CLOUD_SHARES:
+        token = share["token"]
+        is_ch_folder = share["is_changes_folder"]
+        found = list_cloud_excel_files_for_token(token)
+        print(f"Папка {token}: найдено {len(found)} файлов -> {[f[0] for f in found]}")
+        for fn, href, auth_pair in found:
+            all_files.append((fn, href, auth_pair, is_ch_folder))
+
+    if not all_files:
         print("Файлы в облаке не найдены или облако недоступно.")
         return
 
-    print("Файлы в облаке:", [f[0] for f in files])
     db = get_gist_data()
     db.setdefault("groups", {})
     db.setdefault("weeklyBase", {})
@@ -421,16 +445,16 @@ def sync_from_college_cloud():
     cleanup_old_dates(db)
     changed_any = False
 
-    # Сначала базовые расписания, затем изменения
-    files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
+    # Сначала грузим все основные расписания (is_ch_folder == False), затем изменения
+    all_files.sort(key=lambda x: (1 if (x[3] or re.search(r"изменен", x[0], re.I)) else 0, x[0]))
 
     merged_snapshot = {}
 
-    for filename, href, auth_pair in files:
+    for filename, href, auth_pair, is_ch_folder in all_files:
         content = download_cloud_file(href, auth_pair)
         if not content:
             continue
-        parsed_list = parse_all_groups_from_excel(content, filename)
+        parsed_list = parse_all_groups_from_excel(content, filename, force_change=is_ch_folder)
         if not parsed_list:
             continue
 
@@ -460,15 +484,13 @@ def sync_from_college_cloud():
 
         for key, info in dates_map.items():
             weekday_name = get_weekday_name(key, info["dateStr"])
-            # Обновляем недельный шаблон этой группы
             update_weekly_template(db, grp_name, weekday_name, info["lessons"], info["isChange"])
 
-            # Берём существующие пары дня из Gist или из недельного шаблона, чтобы не потерять незаменённые пары
             old_entry = db["groups"][grp_name].get(key)
             old_lessons = old_entry.get("lessons", []) if old_entry else []
             weekly_lessons = db.get("weeklyBase", {}).get(grp_name, {}).get(weekday_name, [])
 
-            base_for_day = old_lessons if old_lessons else weekly_lessons
+            base_for_day = weekly_lessons if weekly_lessons else old_lessons
             if info["isChange"] and base_for_day:
                 final_lessons = merge_lessons(base_for_day, info["lessons"])
             else:
