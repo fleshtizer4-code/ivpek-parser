@@ -175,7 +175,6 @@ def clean_room(val):
     return s if s and s.lower() != "nan" else "—"
 
 def extract_date_from_text(text):
-    """Извлекает (date_key, date_str) из строки вида 'НА 04.12.2026 (ПЯТНИЦА)' или '4 декабря'"""
     if not text:
         return None, None
     m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", text)
@@ -211,7 +210,6 @@ def norm_cell_str(val):
     return s
 
 def is_group_header_row(ws, r):
-    """Проверяет, является ли строка r строкой заголовков групп (содержит >=2 номеров групп и не является строкой пары)"""
     pair_code = norm_cell_str(ws.cell(r, 1).value)
     if pair_code in PAIR_MAP:
         return False
@@ -226,12 +224,10 @@ def is_group_header_row(ws, r):
     )
 
 def parse_all_groups_from_excel(file_bytes, filename):
-    """Извлекает расписание для ВСЕХ групп со всех листов Excel"""
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     file_is_change = bool(re.search(r"изменен", filename, re.I))
     fn_date_key, fn_date_str = extract_date_from_text(filename)
 
-    # Возвращает список записей: [{"dateKey": ..., "dateStr": ..., "isChange": ..., "groups": {grp: lessons}}]
     results = []
 
     for ws in wb.worksheets:
@@ -240,7 +236,6 @@ def parse_all_groups_from_excel(file_bytes, filename):
         if not sheet_date_key:
             sheet_date_key, sheet_date_str = fn_date_key, fn_date_str
 
-        # Собираем все даты по строкам листа (на случай, если в одном листе несколько дней или дата стоит правее 15-го столбца)
         row_dates = {}
         for r in range(1, ws.max_row + 1):
             for c in range(1, ws.max_column + 1):
@@ -255,7 +250,6 @@ def parse_all_groups_from_excel(file_bytes, filename):
                     if not sheet_date_key:
                         sheet_date_key, sheet_date_str = dk, ds
 
-        # Ищем все заголовки групп по всему листу
         group_headers = []
         for r in range(1, ws.max_row + 1):
             pair_code = norm_cell_str(ws.cell(r, 1).value)
@@ -269,7 +263,6 @@ def parse_all_groups_from_excel(file_bytes, filename):
                         for rr in range(r + 1, min(r + 4, ws.max_row + 1))
                     )
                     if has_pairs_below:
-                        # Ищем ближайшую дату выше этой строки (или берём общую дату листа/файла)
                         best_dk, best_ds = sheet_date_key, sheet_date_str
                         earlier_date_rows = [dr for dr in row_dates.keys() if dr <= r]
                         if earlier_date_rows:
@@ -281,14 +274,12 @@ def parse_all_groups_from_excel(file_bytes, filename):
         if not group_headers:
             continue
 
-        # Группируем найденное по дате (dateKey)
         by_date = {}
         for group_name, group_row, group_col, dk, ds in group_headers:
             lessons = []
             for r in range(group_row + 1, min(group_row + 12, ws.max_row + 1)):
                 pair_code = norm_cell_str(ws.cell(r, 1).value)
                 if pair_code not in PAIR_MAP:
-                    # Останавливаемся только если началась новая строка с заголовками групп
                     if is_group_header_row(ws, r):
                         break
                     continue
@@ -331,12 +322,30 @@ def parse_all_groups_from_excel(file_bytes, filename):
 
     return results
 
+def merge_lessons(base_lessons, change_lessons):
+    """Накладывает точечные замены из файла 'Изменение' поверх основного расписания дня"""
+    if not base_lessons:
+        return change_lessons
+
+    by_num = {str(l["num"]): dict(l) for l in base_lessons}
+    for ch in change_lessons:
+        num = str(ch["num"])
+        subj_low = ch["subject"].strip().lower()
+        # Если в файле изменений указана отмена пары ("нет", "отмена", "-") — убираем её из расписания
+        if subj_low in ("нет", "отмена", "отменена", "-", "—"):
+            by_num.pop(num, None)
+        else:
+            by_num[num] = dict(ch)
+
+    return sorted(by_num.values(), key=lambda x: int(x["num"]))
+
 def sync_from_college_cloud():
     files = list_cloud_excel_files()
     if not files:
         print("Файлы в облаке не найдены или облако недоступно.")
         return
 
+    print("Файлы в облаке:", [f[0] for f in files])
     db = get_gist_data()
     if "groups" not in db:
         db["groups"] = {}
@@ -344,7 +353,11 @@ def sync_from_college_cloud():
     cleanup_old_dates(db)
     changed_any = False
 
+    # Сначала собираем в памяти полную картину за текущий проход:
+    # сначала базовые расписания, затем поверх них накладываем "Изменения"
     files.sort(key=lambda x: (1 if re.search(r"изменен", x[0], re.I) else 0, x[0]))
+
+    merged_snapshot = {}  # {grp_name: {dateKey: {"dateStr": ..., "lessons": [...], "isChange": bool}}}
 
     for filename, href, auth_pair in files:
         content = download_cloud_file(href, auth_pair)
@@ -356,25 +369,46 @@ def sync_from_college_cloud():
 
         for parsed in parsed_list:
             key = parsed["dateKey"]
-            for grp_name, new_lessons in parsed["groups"].items():
-                if grp_name not in db["groups"]:
-                    db["groups"][grp_name] = {}
+            is_ch = parsed["isChange"]
+            for grp_name, lessons in parsed["groups"].items():
+                if grp_name not in merged_snapshot:
+                    merged_snapshot[grp_name] = {}
 
-                old_entry = db["groups"][grp_name].get(key)
-                old_lessons = old_entry.get("lessons", []) if old_entry else []
-
-                if old_lessons != new_lessons:
-                    db["groups"][grp_name][key] = {
+                if not is_ch or key not in merged_snapshot[grp_name]:
+                    merged_snapshot[grp_name][key] = {
                         "dateStr": parsed["dateStr"],
-                        "lessons": new_lessons
+                        "lessons": lessons,
+                        "isChange": is_ch
                     }
-                    changed_any = True
-                    print(f"[{grp_name}] Обновлено из '{filename}' -> {key} ({len(new_lessons)} пар)")
+                else:
+                    # Поверх основного расписания накладываем только изменённые пары
+                    combined = merge_lessons(merged_snapshot[grp_name][key]["lessons"], lessons)
+                    merged_snapshot[grp_name][key]["lessons"] = combined
+                    merged_snapshot[grp_name][key]["isChange"] = True
+                    if "(" in parsed["dateStr"]:
+                        merged_snapshot[grp_name][key]["dateStr"] = parsed["dateStr"]
 
-                    if grp_name == MY_GROUP:
-                        lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
-                        title = f"⚡ Изменение на {key}!" if parsed["isChange"] else f"📅 Расписание на {key}"
-                        send_push_notification(title, "\n".join(lines))
+    for grp_name, dates_map in merged_snapshot.items():
+        if grp_name not in db["groups"]:
+            db["groups"][grp_name] = {}
+
+        for key, info in dates_map.items():
+            old_entry = db["groups"][grp_name].get(key)
+            old_lessons = old_entry.get("lessons", []) if old_entry else []
+            new_lessons = info["lessons"]
+
+            if old_lessons != new_lessons:
+                db["groups"][grp_name][key] = {
+                    "dateStr": info["dateStr"],
+                    "lessons": new_lessons
+                }
+                changed_any = True
+                print(f"[{grp_name}] Обновлено -> {key} ({len(new_lessons)} пар)")
+
+                if grp_name == MY_GROUP:
+                    lines = [f"{l['num']} пара ({l['start']}): {l['subject']} — каб. {l['room']}" for l in new_lessons]
+                    title = f"⚡ Изменение на {key}!" if info["isChange"] else f"📅 Расписание на {key}"
+                    send_push_notification(title, "\n".join(lines))
 
     if changed_any:
         db["updatedAt"] = datetime.now(MSK).strftime("%d.%m %H:%M")
